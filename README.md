@@ -1,49 +1,54 @@
 # fiskeridir-collector
 
-Daily collector for the Norwegian fishing vessel registry (Fartøyregisteret) published by Fiskeridirektoratet. Pulls every registered fishing vessel in Norway via their open REST API and writes the raw response as immutable timestamped files to GCS.
+Daily snapshot of every registered fishing vessel in Norway from Fiskeridirektoratet's open REST API. Writes raw JSONL to GCS. No transformation — downstream parser owns schema.
 
-## What is this data?
+## Source
 
-Norway requires every vessel used for commercial fishing to register in the Fartøyregisteret. This registry is the authoritative source for **who owns what boat**. It contains approximately 4,665 active vessels at any time.
+Fiskeridirektoratet maintains the Fartøyregisteret (vessel registry): every vessel licensed for commercial fishing in Norwegian waters. The API at `api.fiskeridir.no/vessel-registry/api/v1/vessels` returns JSON, paginated at 100/page, no auth. ~4,665 vessels total. Updated on business days.
 
-Each vessel record contains: the owner's organisasjonsnummer (orgnr), the vessel's registration mark (e.g. "M-0005-AV"), its radio call sign (used for AIS identification), and physical characteristics (length, gross tonnage, engine power, build year). The call sign is the bridge between **vessel identity** and **corporate identity** — without it, AIS positions are just anonymous dots on a map.
+## What one row is
 
-When a company sells a vessel, the registry updates the orgnr field. When a vessel is rebuilt, the length and engine power change. When a vessel is scrapped or deregistered, it disappears from the next pull. These changes are not visible from financial statements — they happen between reporting dates and can signal material changes in a fishing company's operational capacity.
+One JSON object = one vessel. The vessel is the physical hull identified by `vessel_id` (Fiskeridir internal integer, stable across ownership transfers). The owner is an `organisasjonsnummer` (9-digit Norwegian company ID). When a vessel is sold, the hull keeps its `vessel_id` but the orgnr changes.
 
-## Why does a credit analyst care?
+## Key fields in the raw JSON
 
-Fishing vessels are **the primary operating asset** for fishing companies. A trawler worth 50-500M NOK is typically debt-financed with the vessel itself as collateral. The analyst's questions are:
+```
+id                          int     → vessel_id after flatten
+registrationMark            str     "M-0005-AV" (fylke-nummer-kommune)
+radioCallSign               str     "LGWH" — the AIS bridge key
+name                        str     vessel name
+length                      float   meters, greatest length
+grossTonnage                float   GT (1969 or other convention)
+buildYear                   int
+enginePower                 int     kW
+municipalityCode            str     4-digit kommune
+owners[].organization.id    int     → maps to orgnr via /organizations endpoint
+owners[].organization.organizationNumber  str  orgnr (9 digits)
+owners[].ownershipPercentage  float  usually 100.0
+```
 
-- **Has my client bought or sold vessels since the last annual review?** A sale reduces operating capacity and collateral value. A purchase increases leverage. Neither shows up in finstat until 6-18 months later.
-- **Has the vessel been rebuilt or re-engined?** A major rebuild (visible as `rebuild_year` or `engine_build_year` changing) signals capital investment. This should correlate with CAPEX in the next financial statement.
-- **Has a vessel been transferred to a related company?** Common in fleet restructuring — the vessel moves from one group entity to another. Shows as `disappeared` on the old orgnr and `new` on the new one, on the same day, with the same `vessel_id`.
-- **Is the registered fleet consistent with what the company claims?** If the loan agreement says "3 trawlers" but the registry shows 2, that's a covenant question.
+**Gotcha**: the `owners` array can contain multiple entries. ~3% of vessels have 2+ owners in the API. The parser keeps only the primary (highest ownership percentage). Multi-owner vessels are logged as drops.
 
-## Data source
-
-- **API**: `https://api.fiskeridir.no/vessel-registry/api/v1/vessels` (open, no auth, JSON)
-- **Pagination**: offset-based, 100 vessels per page, ~47 pages for full pull
-- **Refresh**: Fiskeridirektoratet updates daily (business days)
-- **Rate limit**: no published limit, we use 0.2s delay between requests
-- **Tripwire**: collector aborts if total_count < 4,000 (catches API outages before writing bad data)
+**Gotcha**: `grossTonnage` uses two different measurement conventions (1969 and "other"). The `tonnageMeasurement` field tells you which. The parser normalizes to a single `tonnage_gt` + `tonnage_type` pair.
 
 ## GCS output
 
 ```
 gs://sondre_brreg_data/fiskeridir/raw/{date}/
-├── vessels.jsonl.gz    one JSON object per vessel, gzip-compressed
-└── meta.json           run metadata (run_id, total_count, fetched_count, started_at, elapsed_s)
+├── vessels.jsonl.gz    one JSON per line, gzip
+└── meta.json           {run_id, total_count, fetched_count, started_at, elapsed_s}
 ```
 
-Each line in `vessels.jsonl.gz` is the raw API response for one vessel, unmodified. The downstream parser (fiskeridir-parser) reads from here.
+Raw files are immutable. Same date = same content (deterministic at the API).
 
-## Cloud Run
+## Tripwire
 
-- **Job**: `fiskeridir-collector`
-- **Region**: `europe-north1`
-- **Schedule**: 06:30 Oslo daily (via Cloud Scheduler in `europe-west1`)
-- **Runtime**: ~2 min for full pull (4,665 vessels × 0.2s delay = ~15 min worst case, but pagination reduces actual calls to ~47)
+Aborts if `total_count < 4,000`. This catches API outages before writing an empty or partial snapshot that downstream would interpret as mass vessel deregistration.
+
+## Schedule
+
+Cloud Run Job `fiskeridir-collector`, 06:30 Oslo daily. ~2 min runtime.
 
 ## Downstream
 
-→ fiskeridir-parser (reads `raw/{date}/vessels.jsonl.gz`, produces admitted snapshot + 12-col changelog)
+→ `fiskeridir-parser`: reads `raw/{date}/vessels.jsonl.gz`, flattens, admits, diffs → snapshot + 12-col changelog
